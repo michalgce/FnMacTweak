@@ -168,6 +168,43 @@ static BOOL wasADSInitialized = NO;
 static GCKeyboardInput *storedKeyboardInput = nil;
 static GCKeyboardValueChangedHandler storedKeyboardHandler = nil;
 
+// Forward declarations — defined after %ctor but needed inside kbMonitor block
+static BOOL isTriggerHeld      = NO;
+static BOOL lockClickConsumed  = NO;
+static BOOL unlockingWhileFiring = NO;
+static void createPopup(void);
+static void updateMouseLock(BOOL value);
+extern void updateRedDotVisibility(void);
+
+// --------- WASD MOVEMENT VIA GCVirtualController LEFT THUMBSTICK ---------
+// W/A/S/D map to left thumbstick X/Y on a virtual GCController.
+// Fortnite supports MFi controllers for movement — left stick = movement.
+// GCVirtualController is created after app launch (UIKit must be ready).
+
+static BOOL wasdState[4] = {};   // [0]=W [1]=A [2]=S [3]=D
+static GCVirtualController *g_virtualController = nil;
+
+static void updateJoystickFromWASD(void) {
+    if (!g_virtualController) return;
+
+    float dx = 0, dy = 0;
+    if (wasdState[0]) dy += 1.0f;  // W → forward  (positive Y on stick)
+    if (wasdState[2]) dy -= 1.0f;  // S → backward
+    if (wasdState[1]) dx -= 1.0f;  // A → left
+    if (wasdState[3]) dx += 1.0f;  // D → right
+
+    float len = sqrtf(dx*dx + dy*dy);
+    if (len > 1.0f) { dx /= len; dy /= len; }
+
+    // setPosition:forDirectionPadElement: takes a CGPoint (x,y) and element name
+    SEL sel = NSSelectorFromString(@"setPosition:forDirectionPadElement:");
+    if ([g_virtualController respondsToSelector:sel]) {
+        CGPoint pos = CGPointMake(dx, dy);
+        ((void(*)(id,SEL,CGPoint,id))objc_msgSend)(
+            g_virtualController, sel, pos, GCInputLeftThumbstick);
+    }
+}
+
 // --------- DEVICE SPOOFING ---------
 // Intercepts sysctl/sysctlbyname to report DEVICE_MODEL and OEM_ID,
 // making Fortnite treat this Mac as a supported iOS device.
@@ -326,6 +363,47 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
     loadKeyRemappings();
     loadFortniteKeybinds();
 
+    // GCVirtualController — create after UIKit is ready (post-launch)
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidFinishLaunchingNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (@available(iOS 15, *)) {
+                GCVirtualControllerConfiguration *cfg =
+                    [[GCVirtualControllerConfiguration alloc] init];
+                cfg.elements = [NSSet setWithObject:GCInputLeftThumbstick];
+                g_virtualController =
+                    [GCVirtualController virtualControllerWithConfiguration:cfg];
+                void (^reply)(NSError *) = ^(NSError *error) {
+                    if (error) {
+                        NSLog(@"[FnMacTweak] VirtualController error: %@",
+                              error.localizedDescription);
+                        return;
+                    }
+                    NSLog(@"[FnMacTweak] VirtualController connected ✓ (stick ready)");
+                    // Hide the on-screen thumbstick overlay
+                    SEL updateSel = NSSelectorFromString(@"updateConfigurationForElement:configuration:");
+                    if ([g_virtualController respondsToSelector:updateSel]) {
+                        void (^cfgBlock)(GCVirtualControllerElementConfiguration *) =
+                            ^(GCVirtualControllerElementConfiguration *cfg) {
+                                cfg.hidden = YES;
+                            };
+                        ((void(*)(id,SEL,id,id))objc_msgSend)(
+                            g_virtualController, updateSel, GCInputLeftThumbstick, cfgBlock);
+                    }
+                };
+                SEL connectSel = NSSelectorFromString(@"connectWithReplyHandler:");
+                if ([g_virtualController respondsToSelector:connectSel])
+                    ((void(*)(id,SEL,id))objc_msgSend)(g_virtualController, connectSel, reply);
+                else
+                    NSLog(@"[FnMacTweak] VirtualController: connectWithReplyHandler: not found");
+            }
+        });
+    }];
+
     showWelcomePopupIfNeeded();
 
     isBorderlessModeEnabled = [tweakDefaults() boolForKey:kBorderlessWindowKey];
@@ -436,13 +514,212 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
             NSInvocation *inv = [NSInvocation invocationWithMethodSignature:[nsEventClass methodSignatureForSelector:addMonitorSel]];
             [inv setSelector:addMonitorSel];
             [inv setTarget:nsEventClass];
-            
+
             [inv setArgument:&scrollMask atIndex:2];
-            
+
             id blockArg = [handlerBlock copy];
             [inv setArgument:&blockArg atIndex:3];
-            
+
             [inv invoke];
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // NSEvent keyboard monitor — FlagsChanged for Option key detection,
+        // KeyDown/KeyUp for P key popup, key remapping, and WASD thumbstick.
+        // NSEventMaskKeyDown=1<<10, NSEventMaskKeyUp=1<<11, FlagsChanged=1<<12
+        // ─────────────────────────────────────────────────────────────────────
+        unsigned long long keyMask = (1ULL << 10) | (1ULL << 11) | (1ULL << 12);
+
+        // macOS VK → GCKeyCode map (USB HID)
+        static const GCKeyCode nsVKToGC[128] = {
+            [0]=4,[1]=22,[2]=7,[3]=9,[4]=11,[5]=5,[6]=6,[7]=8,
+            [8]=28,[9]=25,[10]=10,[11]=13,[12]=14,[13]=26,[14]=12,
+            [15]=18,[16]=21,[17]=23,[18]=30,[19]=31,[20]=32,[21]=33,
+            [22]=34,[23]=19,[24]=20,[25]=27,[26]=15,[27]=29,[28]=16,
+            [29]=17,[30]=0,[31]=0,[32]=0,[33]=0,[34]=0,[35]=19, // 35=P (VK_P=35→GCKeyCodeKeyP=19? actually need to check)
+            [36]=40,[37]=0,[38]=0,[39]=52,[40]=53,[41]=0,[42]=0,
+            [43]=51,[44]=44,[45]=24,[46]=0,[47]=0,[48]=43,[49]=44,
+            [50]=53,[51]=42,[52]=0,[53]=0,[55]=227,[56]=225,[57]=57,
+            [58]=226,[59]=224,[60]=0,[61]=0,[62]=0,[63]=0,[64]=0,
+            [65]=99,[66]=0,[67]=85,[69]=83,[70]=0,[71]=71,[72]=0,
+            [75]=84,[76]=88,[77]=0,[78]=87,[79]=79,[80]=80,[81]=81,
+            [82]=82,[83]=98,[84]=89,[85]=90,[86]=91,[87]=92,[88]=93,
+            [89]=94,[90]=95,[91]=96,[92]=97,[96]=62,[97]=63,[98]=64,
+            [99]=65,[100]=66,[101]=67,[102]=68,[103]=69,[104]=70,
+            [105]=71,[106]=77,[107]=86,[108]=0,[109]=78,[110]=76,
+            [111]=69,[112]=0,[113]=0,[114]=73,[115]=74,[116]=75,
+            [117]=76,[118]=61,[119]=77,[120]=59,[121]=78,[122]=58,
+            [123]=80,[124]=79,[125]=81,[126]=82,
+        };
+
+        static SEL keyCodeSel  = NULL;
+        static SEL modFlagsSel = NULL;
+        static SEL typeSel2    = NULL;
+        if (!keyCodeSel)  keyCodeSel  = NSSelectorFromString(@"keyCode");
+        if (!modFlagsSel) modFlagsSel = NSSelectorFromString(@"modifierFlags");
+        if (!typeSel2)    typeSel2    = NSSelectorFromString(@"type");
+
+        static BOOL prevOptionHeld = NO;
+
+        id (^kbMonitor)(id) = ^id(id event) {
+            NSUInteger evType = ((NSUInteger(*)(id,SEL))objc_msgSend)(event, typeSel2);
+
+            // ── FlagsChanged (12): Option key → isTriggerHeld ─────────────
+            if (evType == 12) {
+                NSUInteger flags = ((NSUInteger(*)(id,SEL))objc_msgSend)(event, modFlagsSel);
+                BOOL optNow = (flags & 0x80000) != 0; // NSEventModifierFlagOption
+                if (optNow == prevOptionHeld) return event;
+                prevOptionHeld = optNow;
+
+                if (optNow) {
+                    if (isPopupVisible) return event;
+                    UIApplication *app = [UIApplication sharedApplication];
+                    if ([app respondsToSelector:@selector(_cancelAllTouches)])
+                        [app performSelector:@selector(_cancelAllTouches)];
+                    isTriggerHeld        = YES;
+                    lockClickConsumed    = NO;
+                    unlockingWhileFiring = isMouseLocked;
+                } else {
+                    isTriggerHeld        = NO;
+                    unlockingWhileFiring = NO;
+                    lockClickConsumed    = NO;
+                }
+                return event;
+            }
+
+            // ── KeyDown (10) / KeyUp (11) ──────────────────────────────────
+            BOOL pressed = (evType == 10);
+            unsigned short nsVK = ((unsigned short(*)(id,SEL))objc_msgSend)(event, keyCodeSel);
+            if (nsVK >= 128) return event;
+
+            GCKeyCode keyCode = nsVKToGC[nsVK];
+            if (keyCode == 0) return event;
+
+            // Consume Option key events — handled entirely via FlagsChanged
+            if (keyCode == TRIGGER_KEY) return nil;
+
+            // WASD → GCVirtualController left thumbstick (Fortnite movement)
+            // Drive movement via virtual controller so Fortnite's GCController
+            // input path handles it, regardless of whether PlayTools is loaded.
+            {
+                int idx = -1;
+                if (keyCode == 26) idx = 0;       // W
+                else if (keyCode == 4)  idx = 1;  // A
+                else if (keyCode == 22) idx = 2;  // S
+                else if (keyCode == 7)  idx = 3;  // D
+                if (idx >= 0) {
+                    wasdState[idx] = pressed;
+                    updateJoystickFromWASD();
+                    // Don't return — let the event pass through too
+                }
+            }
+
+            // Key capture for popup remapping UI
+            if (keyCaptureCallback != nil && pressed) {
+                keyCaptureCallback(keyCode);
+                return nil;
+            }
+
+            // P key → show/hide settings popup (always on main thread via NSEvent monitor)
+            if (pressed && keyCode == POPUP_KEY) {
+                if (!popupWindow) createPopup();
+                if (isPopupVisible) {
+                    popupViewController *vc = (popupViewController *)popupWindow.rootViewController;
+                    if ([vc respondsToSelector:@selector(closeButtonTapped)])
+                        [vc performSelector:@selector(closeButtonTapped)];
+                    else { isPopupVisible = NO; popupWindow.hidden = YES; updateRedDotVisibility(); }
+                } else {
+                    isPopupVisible = YES; popupWindow.hidden = NO;
+                }
+                isMouseLocked = NO;
+                updateMouseLock(NO);
+                return nil;
+            }
+
+            // Key remapping — check advanced remaps and (if GCKeyboard is active)
+            // Fortnite keybinds. When storedKeyboardHandler is nil, Fortnite is NOT
+            // using GCKeyboard at all — fortniteRemap/fortniteBlockedDefaults are stale
+            // and must be skipped, otherwise they silently block WASD movement.
+            if (keyCode < 256) {
+                GCKeyCode customRemap = keyRemapArray[keyCode];
+                if (customRemap == (GCKeyCode)-1) return nil; // blocked
+
+                GCKeyCode finalKey = 0;
+                if (customRemap != 0) {
+                    finalKey = customRemap;
+                } else if (storedKeyboardHandler != nil) {
+                    // GCKeyboard active — apply Fortnite keybind remapping so NSEvent
+                    // and GCKeyboard don't double-fire.
+                    GCKeyCode fortniteRemap = fortniteRemapArray[keyCode];
+                    if (fortniteRemap != 0) {
+                        finalKey = fortniteRemap;
+                    } else if (fortniteBlockedDefaults[keyCode] != 0) {
+                        return nil; // default key remapped away — block it
+                    }
+                }
+
+                if (finalKey != 0 && finalKey < 256) {
+                    // Find the NS VK for the remapped GCKeyCode
+                    unsigned short remappedVK = 0;
+                    for (int i = 0; i < 128; i++) {
+                        if (nsVKToGC[i] == finalKey) { remappedVK = (unsigned short)i; break; }
+                    }
+                    if (remappedVK > 0) {
+                        // Build a new NSEvent with the remapped keyCode via factory method.
+                        static SEL createKeySel = NULL;
+                        if (!createKeySel) createKeySel = NSSelectorFromString(
+                            @"keyEventWithType:location:modifierFlags:timestamp:"
+                            @"windowNumber:context:characters:charactersIgnoringModifiers:"
+                            @"isARepeat:keyCode:");
+                        NSMethodSignature *sig = [nsEventClass methodSignatureForSelector:createKeySel];
+                        if (sig) {
+                            NSInvocation *inv2 = [NSInvocation invocationWithMethodSignature:sig];
+                            [inv2 setTarget:nsEventClass];
+                            [inv2 setSelector:createKeySel];
+                            [inv2 setArgument:&evType   atIndex:2];
+                            CGPoint loc = CGPointZero;
+                            [inv2 setArgument:&loc      atIndex:3];
+                            NSUInteger origFlags = ((NSUInteger(*)(id,SEL))objc_msgSend)(event, modFlagsSel);
+                            [inv2 setArgument:&origFlags atIndex:4];
+                            static SEL tsSel = NULL;
+                            static SEL wNumSel = NULL;
+                            static SEL isRepSel = NULL;
+                            if (!tsSel)    tsSel    = NSSelectorFromString(@"timestamp");
+                            if (!wNumSel)  wNumSel  = NSSelectorFromString(@"windowNumber");
+                            if (!isRepSel) isRepSel = NSSelectorFromString(@"isARepeat");
+                            NSTimeInterval ts = ((NSTimeInterval(*)(id,SEL))objc_msgSend)(event, tsSel);
+                            NSInteger wNum = ((NSInteger(*)(id,SEL))objc_msgSend)(event, wNumSel);
+                            BOOL isRepeat = ((BOOL(*)(id,SEL))objc_msgSend)(event, isRepSel);
+                            [inv2 setArgument:&ts       atIndex:5];
+                            [inv2 setArgument:&wNum     atIndex:6];
+                            id ctx = nil;
+                            [inv2 setArgument:&ctx      atIndex:7];
+                            NSString *chars = @"";
+                            [inv2 setArgument:&chars    atIndex:8];
+                            [inv2 setArgument:&chars    atIndex:9];
+                            [inv2 setArgument:&isRepeat atIndex:10];
+                            [inv2 setArgument:&remappedVK atIndex:11];
+                            [inv2 invoke];
+                            id __unsafe_unretained remapped = nil;
+                            [inv2 getReturnValue:&remapped];
+                            if (remapped) return remapped;
+                        }
+                    }
+                }
+            }
+
+            return event;
+        };
+
+        if ([nsEventClass respondsToSelector:addMonitorSel]) {
+            NSInvocation *kbInv = [NSInvocation invocationWithMethodSignature:
+                [nsEventClass methodSignatureForSelector:addMonitorSel]];
+            [kbInv setSelector:addMonitorSel];
+            [kbInv setTarget:nsEventClass];
+            [kbInv setArgument:&keyMask atIndex:2];
+            id kbBlock = [kbMonitor copy];
+            [kbInv setArgument:&kbBlock atIndex:3];
+            [kbInv invoke];
         }
     }
 }
@@ -550,9 +827,6 @@ static BOOL leftClickSentToGame  = NO;
 static GCControllerButtonValueChangedHandler leftButtonGameHandler = nil;
 static GCControllerButtonValueChangedHandler leftButtonRawHandler  = nil; // raw game handler, never the wrapper
 static GCControllerButtonInput *leftButtonInput = nil;
-static BOOL isTriggerHeld        = NO;
-static BOOL lockClickConsumed    = NO;
-static BOOL unlockingWhileFiring = NO;
 static UIView  *lastCheckedView     = nil;
 static BOOL     lastViewWasUIElement = NO;
 static UIWindow *cachedKeyWindow    = nil;
@@ -721,13 +995,18 @@ static void installMouseButtonHandlers(GCMouseInput *mi) {
 - (void)setMouseMovedHandler:(GCMouseMoved)handler {
     if (!handler) { %orig; return; }
 
-    GCMouse *currentMouse = GCMouse.current;
-    if (currentMouse && currentMouse.handlerQueue != dispatch_get_main_queue())
-        currentMouse.handlerQueue = dispatch_get_main_queue();
-
-    // Install handlers on middle + all aux buttons right now.
-    // self IS the GCMouseInput — all buttons are fully constructed at this point.
-    installMouseButtonHandlers(self);
+    // GCKit can call setMouseMovedHandler: from a background thread.
+    // handlerQueue and installMouseButtonHandlers both touch GCKit internals that
+    // may post notifications picked up by UIKit-Mac bridge — must be on main thread.
+    GCMouseInput *capturedSelf = self;
+    void (^setup)(void) = ^{
+        GCMouse *currentMouse = GCMouse.current;
+        if (currentMouse && currentMouse.handlerQueue != dispatch_get_main_queue())
+            currentMouse.handlerQueue = dispatch_get_main_queue();
+        installMouseButtonHandlers(capturedSelf);
+    };
+    if ([NSThread isMainThread]) setup();
+    else dispatch_async(dispatch_get_main_queue(), setup);
 
     // Fix #2: reset accumulator state whenever the game re-registers its handler
     // (e.g. on respawn, menu transitions). Prevents stale ADS/hip state from
@@ -767,20 +1046,28 @@ static void installMouseButtonHandlers(GCMouseInput *mi) {
 %hook GCMouse
 
 - (GCMouseInput *)mouseInput {
-    static BOOL handlerQueueSet = NO;
-    if (!handlerQueueSet && self.handlerQueue != dispatch_get_main_queue()) {
-        self.handlerQueue = dispatch_get_main_queue();
-        handlerQueueSet = YES;
-    }
     GCMouseInput *mi = %orig;
     if (!mi) return mi;
-    // If the aux button array grew since last check, reinstall valueChangedHandlers
-    // so any newly-appeared buttons get covered.
+    // If the aux button array grew since last check, reinstall valueChangedHandlers.
+    // Must be dispatched to main thread — setting btn.valueChangedHandler can trigger
+    // GCKit-internal notifications that UIKit-Mac bridge picks up, crashing off-thread.
     static NSUInteger lastAuxCount = 0;
     NSUInteger currentCount = mi.auxiliaryButtons.count;
     if (currentCount > lastAuxCount) {
         lastAuxCount = currentCount;
-        installMouseButtonHandlers(mi);
+        // handlerQueue must also be set on main thread for the same reason.
+        static BOOL handlerQueueSet = NO;
+        GCMouse *mouse = self;
+        GCMouseInput *capturedMi = mi;
+        void (^setup)(void) = ^{
+            if (!handlerQueueSet && mouse.handlerQueue != dispatch_get_main_queue()) {
+                mouse.handlerQueue = dispatch_get_main_queue();
+                handlerQueueSet = YES;
+            }
+            installMouseButtonHandlers(capturedMi);
+        };
+        if ([NSThread isMainThread]) setup();
+        else dispatch_async(dispatch_get_main_queue(), setup);
     }
     return mi;
 }
@@ -1010,7 +1297,7 @@ static void installMouseButtonHandlers(GCMouseInput *mi) {
 
 %end
 
-// =====================================================================
+
 // KEY REMAPPING SYSTEM - ZERO LATENCY OPTIMIZATION
 // =====================================================================
 // Intercept keyboard input and remap keys according to user settings
@@ -1098,7 +1385,7 @@ static void installMouseButtonHandlers(GCMouseInput *mi) {
         
         GCKeyCode finalKey = keyCode;
         BOOL wasRemapped = NO;
-        
+
         if (keyCode < 256) {
             // PRIORITY 1: Check Advanced Custom Remaps first (takes precedence)
             GCKeyCode customRemap = keyRemapArray[keyCode];
