@@ -58,15 +58,6 @@ typedef NS_ENUM(NSInteger, PopupTab) {
 // Tracks which tab is currently visible
 @property (nonatomic, assign) PopupTab currentTab;
 
-// ── Staged keybind system ─────────────────────────────────────────────────────
-// Keybind changes are collected here and only written to NSUserDefaults when
-// the user taps "Apply". This prevents partial saves mid-edit.
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *stagedKeybinds;
-
-// ── Action buttons (Key Remap tab) ────────────────────────────────────────────
-@property (nonatomic, strong) UIButton *applyChangesButton;      // Commits staged keybinds
-@property (nonatomic, strong) UIButton *discardKeybindsButton;   // Discards staged keybinds
-
 // ── Action buttons (Sensitivity tab) ─────────────────────────────────────────
 @property (nonatomic, strong) UIButton *discardSensitivityButton;
 @property (nonatomic, strong) UIButton *applySensitivityButton;

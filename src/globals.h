@@ -68,26 +68,16 @@ extern NSMutableDictionary<NSNumber *, NSNumber *>
     *keyRemappings;                       // For UI display
 extern GCKeyCode keyRemapArray[256];      // Advanced Custom Remaps - ultra-fast
                                           // lookup (0 = no remap, -1 = blocked)
-extern GCKeyCode fortniteRemapArray[256]; // Fortnite Keybinds - ultra-fast
-                                          // lookup (0 = no remap)
-extern uint8_t fortniteBlockedDefaults[256]; // Blocked default keys (1 =
-                                             // blocked, 0 = allowed)
-extern GCKeyCode fortniteReverseMap[256]; // Reverse: defaultKey → currentKey (0
-                                          // = using default)
 // Mouse button remap - zero-latency C arrays. Index = buttonCode -
 // MOUSE_BUTTON_MIDDLE.
 #define MOUSE_REMAP_COUNT 31
 extern GCKeyCode
     mouseButtonRemapArray[MOUSE_REMAP_COUNT]; // Advanced Remaps  — 0 = no remap
-extern GCKeyCode
-    mouseFortniteArray[MOUSE_REMAP_COUNT]; // Fortnite keybinds — 0 = no remap
 
 // Scroll remaps — indexed by (scrollCode - MOUSE_SCROLL_UP), 4 entries:
 // up/down/left/right
 #define MOUSE_SCROLL_COUNT 4
 extern GCKeyCode mouseScrollRemapArray[MOUSE_SCROLL_COUNT];   // Advanced remaps
-extern GCKeyCode mouseScrollFortniteArray[MOUSE_SCROLL_COUNT]; // Fortnite default keybinds
-// Advanced overrides Fortnite: if mouseScrollRemapArray[i] != 0 it wins.
 extern GCKeyCode lastLookupKey;   // Cache for last remapping lookup
 extern GCKeyCode lastRemappedKey; // Cache for last remapped result
 
@@ -122,7 +112,6 @@ extern "C" {
 void recalculateSensitivities(void);
 void loadKeyRemappings(void);
 void saveKeyRemappings(void);
-void loadFortniteKeybinds(void); // Load Fortnite keybinds into fast array
 void updateRedDotVisibility(void);
 void createRedDotIndicator(void);
 void resetRedDotPosition(void);

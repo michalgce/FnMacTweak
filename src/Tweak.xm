@@ -162,12 +162,6 @@ static BOOL wasADSInitialized = NO;
 // We clamp to 1 tick per event and reset GCKit's cache after each one
 // so consecutive same-direction ticks always fire.
 
-// --------- KEYBOARD HANDLER REFERENCE ---------
-// Stored once when GCKeyboardInput hook fires — used to synthesize key events
-// from mouse buttons and scroll wheel remaps.
-static GCKeyboardInput *storedKeyboardInput = nil;
-static GCKeyboardValueChangedHandler storedKeyboardHandler = nil;
-
 // Forward declarations — defined after %ctor but needed inside kbMonitor block
 static BOOL isTriggerHeld      = NO;
 static BOOL lockClickConsumed  = NO;
@@ -361,7 +355,6 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
 
     recalculateSensitivities();
     loadKeyRemappings();
-    loadFortniteKeybinds();
 
     // GCVirtualController — create after UIKit is ready (post-launch)
     [[NSNotificationCenter defaultCenter]
@@ -448,12 +441,9 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
             // macOS deltaY is positive for UP, negative for DOWN
             int scrollCode = (deltaY > 0) ? MOUSE_SCROLL_UP : MOUSE_SCROLL_DOWN;
             int idx = scrollCode - MOUSE_SCROLL_UP;
-            
+
             GCKeyCode kc = (idx >= 0 && idx < MOUSE_SCROLL_COUNT) ? mouseScrollRemapArray[idx] : 0;
-            // Fall back to Fortnite default keybind if no advanced remap is set
-            if (kc == 0 && idx >= 0 && idx < MOUSE_SCROLL_COUNT)
-                kc = mouseScrollFortniteArray[idx];
-            
+
             // PRIORITY 1: Handle User UI overrides (Capture Mode)
             // Even if the mouse is unlocked (we are in the Tweak Settings Menu),
             // this needs to be able to catch the scroll direction!
@@ -462,27 +452,21 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
                 return nil;
             }
 
-            // If a keybind is mapped for this scroll direction, ALWAYS consume the
-            // hardware event — never let raw scroll reach GCKit even when unlocked.
+            // If a keybind is mapped for this scroll direction, consume the event.
             // Exception: if the P settings panel is open, let scroll through so the
             // user can scroll inside the popup normally.
             if (kc != 0 && !isPopupVisible) {
-                if (isMouseLocked && storedKeyboardHandler && storedKeyboardInput) {
-                    GCControllerButtonInput *dummyBtn = [storedKeyboardInput buttonForKeyCode:GCKeyCodeKeyA];
-                    storedKeyboardHandler(storedKeyboardInput, dummyBtn, kc, YES);
-                    storedKeyboardHandler(storedKeyboardInput, dummyBtn, kc, NO);
-                }
-                return nil; // consume in all cases — no raw scroll bleed-through
+                return nil; // consume — no raw scroll bleed-through
             }
 
-            // No keybind — normal scroll behavior requires lock + handlers
-            if (!isMouseLocked || !storedKeyboardHandler || !storedKeyboardInput) return event;
+            // No keybind — normal scroll behavior requires mouse lock
+            if (!isMouseLocked) return event;
 
             // PRIORITY 3: Handle Raw Unmapped Game Scroll (Zero Delay)
             // Only reached when kc == 0 for this direction.
             // Check only this direction — don't block the other unbound direction.
             if (idx >= 0 && idx < MOUSE_SCROLL_COUNT) {
-                if (mouseScrollRemapArray[idx] != 0 || mouseScrollFortniteArray[idx] != 0) return nil;
+                if (mouseScrollRemapArray[idx] != 0) return nil;
             }
 
             GCMouse *currentMouse = GCMouse.current;
@@ -636,10 +620,7 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
                 return nil;
             }
 
-            // Key remapping — check advanced remaps and (if GCKeyboard is active)
-            // Fortnite keybinds. When storedKeyboardHandler is nil, Fortnite is NOT
-            // using GCKeyboard at all — fortniteRemap/fortniteBlockedDefaults are stale
-            // and must be skipped, otherwise they silently block WASD movement.
+            // Key remapping — check advanced remaps.
             if (keyCode < 256) {
                 GCKeyCode customRemap = keyRemapArray[keyCode];
                 if (customRemap == (GCKeyCode)-1) return nil; // blocked
@@ -647,15 +628,6 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
                 GCKeyCode finalKey = 0;
                 if (customRemap != 0) {
                     finalKey = customRemap;
-                } else if (storedKeyboardHandler != nil) {
-                    // GCKeyboard active — apply Fortnite keybind remapping so NSEvent
-                    // and GCKeyboard don't double-fire.
-                    GCKeyCode fortniteRemap = fortniteRemapArray[keyCode];
-                    if (fortniteRemap != 0) {
-                        finalKey = fortniteRemap;
-                    } else if (fortniteBlockedDefaults[keyCode] != 0) {
-                        return nil; // default key remapped away — block it
-                    }
                 }
 
                 if (finalKey != 0 && finalKey < 256) {
@@ -942,11 +914,9 @@ static void installMouseButtonHandlers(GCMouseInput *mi) {
 
                 GCKeyCode kc = mouseButtonRemapArray[idx];
                 if (kc == 0) return;
-
-                if (storedKeyboardHandler && storedKeyboardInput) {
-                    GCControllerButtonInput *dummyBtn = [storedKeyboardInput buttonForKeyCode:GCKeyCodeKeyA];
-                    storedKeyboardHandler(storedKeyboardInput, dummyBtn, kc, pressed);
-                }
+                // Mouse button key synthesis requires GCKeyboardInput handler
+                // (storedKeyboardHandler), which is nil because Fortnite no longer
+                // uses GCKeyboard. Left as-is — UI kept, functionality broken.
             };
         };
 
@@ -1112,10 +1082,10 @@ static void installMouseButtonHandlers(GCMouseInput *mi) {
             // the NSEvent monitor already fired the key — don't double-fire raw scroll.
             if (yValue > 0) {
                 int idx = MOUSE_SCROLL_UP - MOUSE_SCROLL_UP;
-                if (mouseScrollRemapArray[idx] != 0 || mouseScrollFortniteArray[idx] != 0) return;
+                if (mouseScrollRemapArray[idx] != 0) return;
             } else if (yValue < 0) {
                 int idx = MOUSE_SCROLL_DOWN - MOUSE_SCROLL_UP;
-                if (mouseScrollRemapArray[idx] != 0 || mouseScrollFortniteArray[idx] != 0) return;
+                if (mouseScrollRemapArray[idx] != 0) return;
             }
 
             handler(pad, xValue, yValue);
@@ -1297,146 +1267,6 @@ static void installMouseButtonHandlers(GCMouseInput *mi) {
 
 %end
 
-
-// KEY REMAPPING SYSTEM - ZERO LATENCY OPTIMIZATION
-// =====================================================================
-// Intercept keyboard input and remap keys according to user settings
-// PERFORMANCE: Using inline cache function for ~5ns overhead (cache hit)
-// or ~50ns overhead (cache miss). Non-remapped keys: zero overhead.
-
-%hook GCKeyboardInput
-
-- (void)setKeyChangedHandler:(GCKeyboardValueChangedHandler)handler {
-    if (!handler) {
-        %orig;
-        return;
-    }
-
-    // Store the raw handler and keyboard input so mouse buttons / scroll can
-    // synthesize keyboard key events without going through buttonForKeyCode.
-    storedKeyboardInput = self;
-    storedKeyboardHandler = handler;
-    
-    GCKeyboardValueChangedHandler customHandler = ^(GCKeyboardInput * _Nonnull keyboard, GCControllerButtonInput * _Nonnull key, GCKeyCode keyCode, BOOL pressed) {
-        // PRIORITY: Key capture for popup (when adding/changing remappings)
-        if (keyCaptureCallback != nil && pressed) {
-            keyCaptureCallback(keyCode);
-            return; // Don't pass key to game during capture
-        }
-
-        // Left Option + Left Click = LOCK or UNLOCK. Bare tap does nothing.
-        if (keyCode == TRIGGER_KEY) {
-            if (isPopupVisible) return;
-            if (pressed) {
-                // Cancel ALL active UI touches immediately before anything else —
-                // any Direct touch in flight must be cleared before isTriggerHeld
-                // changes the UITouch type, or the press is permanently orphaned.
-                UIApplication *app = [UIApplication sharedApplication];
-                if ([app respondsToSelector:@selector(_cancelAllTouches)])
-                    [app performSelector:@selector(_cancelAllTouches)];
-
-                isTriggerHeld = YES;
-                lockClickConsumed = NO;
-                unlockingWhileFiring = isMouseLocked; // already locked = unlock intent
-            } else {
-                isTriggerHeld = NO;
-                unlockingWhileFiring = NO;
-                // Lock/unlock only happens via Left Option + Left Click (lockClickConsumed).
-                // A bare Left Option tap is intentionally ignored here.
-                lockClickConsumed = NO;
-            }
-            return;
-        }
-        
-        if (pressed && keyCode == POPUP_KEY) {
-            if (!popupWindow) {
-                createPopup();
-            }
-            
-            // If trying to close (popup currently visible), use the close button logic
-            // to check for unsaved changes
-            if (isPopupVisible) {
-                // Get the popup view controller and call its close method
-                popupViewController* viewController = (popupViewController*)popupWindow.rootViewController;
-                if (viewController && [viewController respondsToSelector:@selector(closeButtonTapped)]) {
-                    [viewController performSelector:@selector(closeButtonTapped)];
-                } else {
-                    // Fallback: close directly if view controller not available
-                    isPopupVisible = NO;
-                    popupWindow.hidden = YES;
-                    updateRedDotVisibility();
-                }
-            } else {
-                // Opening popup - just show it
-                isPopupVisible = YES;
-                popupWindow.hidden = NO;
-            }
-            
-            isMouseLocked = false;
-            updateMouseLock(isMouseLocked);
-            return;
-        }
-
-        // TWO-TIER REMAPPING SYSTEM (ULTRA-FAST):
-        // PRIORITY 1: Advanced Custom Remaps - user's explicit overrides (~2ns)
-        // PRIORITY 2: Fortnite Keybinds - custom key → default key (~2ns)
-        // PRIORITY 3: Block default Fortnite keys when remapped away (~2ns)
-        // Total overhead: ~6ns (all are direct array lookups, zero dictionary overhead)
-        
-        GCKeyCode finalKey = keyCode;
-        BOOL wasRemapped = NO;
-
-        if (keyCode < 256) {
-            // PRIORITY 1: Check Advanced Custom Remaps first (takes precedence)
-            GCKeyCode customRemap = keyRemapArray[keyCode];
-            if (customRemap == (GCKeyCode)-1) {
-                // Special case: key is explicitly blocked (remapped to -1)
-                return;
-            } else if (customRemap != 0) {
-                // Advanced Custom Remap found - use it!
-                finalKey = customRemap;
-                wasRemapped = YES;
-            } else {
-                // PRIORITY 2: Check Fortnite keybinds (ultra-fast array lookup)
-                GCKeyCode fortniteRemap = fortniteRemapArray[keyCode];
-                if (fortniteRemap != 0) {
-                    // Fortnite keybind found - use it!
-                    finalKey = fortniteRemap;
-                    wasRemapped = YES;
-                } else {
-                    // PRIORITY 3: Check if this is a blocked default Fortnite key
-                    // Example: if Reload was changed from R to L, we need to block R
-                    if (fortniteBlockedDefaults[keyCode] != 0) {
-                        // This default key has been remapped to another key - block it!
-                        return;
-                    }
-                }
-            }
-        }
-        
-        // CRITICAL FIX: When a key is remapped, we must SUPPRESS the original key entirely
-        // and ONLY send the remapped key. Otherwise both keys will be active.
-        if (wasRemapped) {
-            // Key was remapped - find the key button for the target key and call handler with it
-            // keyboard is already GCKeyboardInput, so call buttonForKeyCode directly
-            GCControllerButtonInput* remappedButton = [keyboard buttonForKeyCode:finalKey];
-            if (remappedButton) {
-                // Call handler with the REMAPPED button, not the original
-                handler(keyboard, remappedButton, finalKey, pressed);
-                return;
-            }
-            // Fallback: if we can't get the remapped button, still suppress original
-            return;
-        }
-        
-        // No remapping - call handler with original key
-        handler(keyboard, key, keyCode, pressed);
-    };
-
-    %orig(customHandler);
-}
-
-%end
 
 // Disable pointer "locking" mechanism
 %hook IOSViewController
