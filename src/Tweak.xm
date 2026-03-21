@@ -199,6 +199,31 @@ static void updateJoystickFromWASD(void) {
     }
 }
 
+
+// Helper: resolve face button element name to extendedGamepad button accessor
+static id getButtonInput(id gamepad, NSString *element) {
+    SEL btnSel = nil;
+    if      ([element isEqualToString:GCInputButtonA]) btnSel = NSSelectorFromString(@"buttonA");
+    else if ([element isEqualToString:GCInputButtonB]) btnSel = NSSelectorFromString(@"buttonB");
+    else if ([element isEqualToString:GCInputButtonX]) btnSel = NSSelectorFromString(@"buttonX");
+    else if ([element isEqualToString:GCInputButtonY]) btnSel = NSSelectorFromString(@"buttonY");
+    return btnSel ? ((id(*)(id,SEL))objc_msgSend)(gamepad, btnSel) : nil;
+}
+
+static void setVirtualButton(NSString *element, BOOL pressed) {
+    if (!g_virtualController) return;
+    id ctrl    = ((id(*)(id,SEL))objc_msgSend)(g_virtualController, NSSelectorFromString(@"controller"));
+    id gamepad = ctrl ? ((id(*)(id,SEL))objc_msgSend)(ctrl, NSSelectorFromString(@"extendedGamepad")) : nil;
+    id btnInput = gamepad ? getButtonInput(gamepad, element) : nil;
+    if (!btnInput) return;
+    // GCVirtualController.setValue:forButtonElement: (public API) does NOT propagate to
+    // extendedGamepad — the ivar stays 0. Use the private _setValue: on GCControllerButtonInput
+    // directly: it updates the value ivar and fires valueChangedHandler, which Fortnite reads.
+    SEL sel = NSSelectorFromString(@"_setValue:");
+    if ([btnInput respondsToSelector:sel])
+        ((void(*)(id,SEL,float))objc_msgSend)(btnInput, sel, pressed ? 1.0f : 0.0f);
+}
+
 // --------- DEVICE SPOOFING ---------
 // Intercepts sysctl/sysctlbyname to report DEVICE_MODEL and OEM_ID,
 // making Fortnite treat this Mac as a supported iOS device.
@@ -367,7 +392,9 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
             if (@available(iOS 15, *)) {
                 GCVirtualControllerConfiguration *cfg =
                     [[GCVirtualControllerConfiguration alloc] init];
-                cfg.elements = [NSSet setWithObject:GCInputLeftThumbstick];
+                cfg.elements = [NSSet setWithObjects:GCInputLeftThumbstick,
+                    GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY, nil];
+                if ([cfg respondsToSelector:@selector(setHidden:)]) cfg.hidden = YES;
                 g_virtualController =
                     [GCVirtualController virtualControllerWithConfiguration:cfg];
                 void (^reply)(NSError *) = ^(NSError *error) {
@@ -376,17 +403,7 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
                               error.localizedDescription);
                         return;
                     }
-                    NSLog(@"[FnMacTweak] VirtualController connected ✓ (stick ready)");
-                    // Hide the on-screen thumbstick overlay
-                    SEL updateSel = NSSelectorFromString(@"updateConfigurationForElement:configuration:");
-                    if ([g_virtualController respondsToSelector:updateSel]) {
-                        void (^cfgBlock)(GCVirtualControllerElementConfiguration *) =
-                            ^(GCVirtualControllerElementConfiguration *cfg) {
-                                cfg.hidden = YES;
-                            };
-                        ((void(*)(id,SEL,id,id))objc_msgSend)(
-                            g_virtualController, updateSel, GCInputLeftThumbstick, cfgBlock);
-                    }
+                    NSLog(@"[FnMacTweak] VirtualController connected ✓");
                 };
                 SEL connectSel = NSSelectorFromString(@"connectWithReplyHandler:");
                 if ([g_virtualController respondsToSelector:connectSel])
@@ -515,23 +532,32 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
         unsigned long long keyMask = (1ULL << 10) | (1ULL << 11) | (1ULL << 12);
 
         // macOS VK → GCKeyCode map (USB HID)
+        // VK codes: kVK_ANSI_* from Carbon Events / HIToolbox
         static const GCKeyCode nsVKToGC[128] = {
-            [0]=4,[1]=22,[2]=7,[3]=9,[4]=11,[5]=5,[6]=6,[7]=8,
-            [8]=28,[9]=25,[10]=10,[11]=13,[12]=14,[13]=26,[14]=12,
-            [15]=18,[16]=21,[17]=23,[18]=30,[19]=31,[20]=32,[21]=33,
-            [22]=34,[23]=19,[24]=20,[25]=27,[26]=15,[27]=29,[28]=16,
-            [29]=17,[30]=0,[31]=0,[32]=0,[33]=0,[34]=0,[35]=19, // 35=P (VK_P=35→GCKeyCodeKeyP=19? actually need to check)
-            [36]=40,[37]=0,[38]=0,[39]=52,[40]=53,[41]=0,[42]=0,
-            [43]=51,[44]=44,[45]=24,[46]=0,[47]=0,[48]=43,[49]=44,
-            [50]=53,[51]=42,[52]=0,[53]=0,[55]=227,[56]=225,[57]=57,
-            [58]=226,[59]=224,[60]=0,[61]=0,[62]=0,[63]=0,[64]=0,
-            [65]=99,[66]=0,[67]=85,[69]=83,[70]=0,[71]=71,[72]=0,
-            [75]=84,[76]=88,[77]=0,[78]=87,[79]=79,[80]=80,[81]=81,
+            // ANSI alpha (VK 0–17): A S D F H G Z X C V § B Q W E R Y T
+            [0]=4,  [1]=22, [2]=7,  [3]=9,  [4]=11, [5]=10, [6]=29, [7]=27,
+            [8]=6,  [9]=25, [10]=0, [11]=5, [12]=20,[13]=26,[14]=8, [15]=21,
+            [16]=28,[17]=23,
+            // Number row (VK 18–29): 1 2 3 4 6 5 = 9 7 - 8 0
+            [18]=30,[19]=31,[20]=32,[21]=33,[22]=35,[23]=34,
+            [24]=46,[25]=38,[26]=36,[27]=45,[28]=37,[29]=39,
+            // Brackets, punctuation, special (VK 30–53)
+            // ] O U [ I P Return L J ' K ; \ , / N M . Tab Space ` Backspace - Escape
+            [30]=48,[31]=18,[32]=24,[33]=47,[34]=12,[35]=19,
+            [36]=40,[37]=15,[38]=13,[39]=52,[40]=14,[41]=51,
+            [42]=49,[43]=54,[44]=56,[45]=17,[46]=16,[47]=55,
+            [48]=43,[49]=44,[50]=53,[51]=42,[52]=0, [53]=41,
+            // Modifiers (VK 54–64): RCmd Cmd LShift CapsLock LAlt LCtrl RShift RAlt RCtrl Fn -
+            [54]=231,[55]=227,[56]=225,[57]=57,
+            [58]=226,[59]=224,[60]=229,[61]=230,[62]=228,[63]=0,[64]=0,
+            // Numpad / function keys (VK 65+)
+            [65]=99,[66]=0, [67]=85,[69]=83,[70]=0, [71]=71,[72]=0,
+            [75]=84,[76]=88,[77]=0, [78]=87,[79]=79,[80]=80,[81]=81,
             [82]=82,[83]=98,[84]=89,[85]=90,[86]=91,[87]=92,[88]=93,
             [89]=94,[90]=95,[91]=96,[92]=97,[96]=62,[97]=63,[98]=64,
             [99]=65,[100]=66,[101]=67,[102]=68,[103]=69,[104]=70,
-            [105]=71,[106]=77,[107]=86,[108]=0,[109]=78,[110]=76,
-            [111]=69,[112]=0,[113]=0,[114]=73,[115]=74,[116]=75,
+            [105]=71,[106]=77,[107]=86,[108]=0, [109]=78,[110]=76,
+            [111]=69,[112]=0, [113]=0, [114]=73,[115]=74,[116]=75,
             [117]=76,[118]=61,[119]=77,[120]=59,[121]=78,[122]=58,
             [123]=80,[124]=79,[125]=81,[126]=82,
         };
@@ -597,6 +623,10 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
                     // Don't return — let the event pass through too
                 }
             }
+
+
+            // R → virtual controller Button X (reload in controller HUD mode)
+            if (keyCode == 21) setVirtualButton(GCInputButtonX, pressed);
 
             // Key capture for popup remapping UI
             if (keyCaptureCallback != nil && pressed) {
