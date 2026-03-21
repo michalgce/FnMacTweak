@@ -1,12 +1,11 @@
 TARGET := iphone:clang:latest:26.0
 INSTALL_TARGET_PROCESSES = SpringBoard
-ADDITIONAL_TARGETS = postinst
 
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = FnMacTweak
 
-FnMacTweak_FILES = ./src/Tweak.xm ./src/FnOverlayWindow.m ./src/views/popupViewController.m ./src/views/welcomeViewController.m ./src/globals.m ./lib/fishhook.c ./lib/ue_reflection.m
+FnMacTweak_FILES = ./src/Tweak.xm ./src/FnOverlayWindow.m ./src/views/popupViewController.m ./src/views/welcomeViewController.m ./src/globals.m ./lib/fishhook.c
 FnMacTweak_FRAMEWORKS = UIKit WebKit
 FnMacTweak_CFLAGS = -fobjc-arc -O3
 
