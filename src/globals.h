@@ -4,6 +4,12 @@
 // For spoofing device specifications
 #define DEVICE_MODEL "iPad17,4"
 #define OEM_ID "A3361"
+#define SPOOFED_DEVICE_NAME "iPad"
+#define SPOOFED_SYSTEM_NAME "iPadOS"
+#define SPOOFED_SYSTEM_VERSION "18.5"
+#define SPOOFED_UNAME_RELEASE "24.5.0"
+#define SPOOFED_UNAME_VERSION "Darwin Kernel Version 24.5.0: Mon Apr 21 20:06:00 PDT 2025; root:xnu-11417.121.6~2/RELEASE_ARM64_T8132"
+#define SPOOFED_HOSTNAME "iPad.local"
 
 // Isolated UserDefaults suite
 #define kTweakSuiteName @"com.fnmactweak.prefs"

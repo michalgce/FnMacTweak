@@ -39,6 +39,27 @@ make package FINALPACKAGE=1
 ```
 The resulting `.deb` will be in the `packages/` directory.
 
+### IPA binary patch helper
+
+`tools/patch_ipa.py` rewrites an input IPA to a new IPA, patches the configured
+Mach-O members in-place inside the archive, and sets the Mac screen-size plist
+flag used by the known-working 40.30 IPA. It preserves all other ZIP members and
+refuses to overwrite the original IPA.
+
+```bash
+python3 tools/patch_ipa.py Fortnite.ipa --strict
+```
+
+By default the script patches:
+
+```text
+Payload/FortniteClient-IOS-Shipping.app/FortniteClient-IOS-Shipping
+Payload/FortniteClient-IOS-Shipping.app/Frameworks/MarketplaceKitWrapper.framework/MarketplaceKitWrapper
+Payload/FortniteClient-IOS-Shipping.app/Info.plist
+```
+
+The default command above applies the full known 40.30 Mac patch set.
+
 ---
 
 ## ⌨️ Typing Mode (Caps Lock)

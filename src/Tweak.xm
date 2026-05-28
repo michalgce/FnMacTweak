@@ -13,6 +13,13 @@
 #import <objc/runtime.h>
 #import <math.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <netinet/in.h>
+#import <signal.h>
+#import <sys/socket.h>
+#import <vector>
 
 // Forward declarations for controller helpers
 static void _updateVStick(BOOL isRight);
@@ -851,6 +858,232 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
     return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
 }
 
+// --------- UE POINTER PROBE ---------
+// Intentionally quiet: one delayed scan after the first warmup/server UDP send.
+static ssize_t (*orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
+static BOOL g_ueProbeScheduled = NO;
+static BOOL g_ueProbeFinished = NO;
+
+struct FnMemRegion {
+    uintptr_t start;
+    uintptr_t end;
+};
+
+static void fnProbeLog(NSString *line) {
+    NSArray<NSURL *> *urls = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    url = [url URLByAppendingPathComponent:@"FnMacTweak-ue-probe.log"];
+    NSString *entry = [NSString stringWithFormat:@"%@\n", line];
+    NSData *data = [entry dataUsingEncoding:NSUTF8StringEncoding];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
+        [data writeToURL:url atomically:YES];
+        return;
+    }
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingToURL:url error:nil];
+    if (!handle) return;
+    [handle seekToEndOfFile];
+    [handle writeData:data];
+    [handle closeFile];
+}
+
+static BOOL fnMainImageBounds(uintptr_t *outStart, uintptr_t *outEnd) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "FortniteClient-IOS-Shipping")) continue;
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        if (!mh) return NO;
+        uintptr_t lo = (uintptr_t)mh;
+        uintptr_t hi = lo;
+        const uint8_t *cmdPtr = (const uint8_t *)(mh + 1);
+        for (uint32_t c = 0; c < mh->ncmds; c++) {
+            const struct load_command *lc = (const struct load_command *)cmdPtr;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (seg->vmsize) {
+                    uintptr_t s = (uintptr_t)(seg->vmaddr + slide);
+                    uintptr_t e = s + (uintptr_t)seg->vmsize;
+                    lo = MIN(lo, s);
+                    hi = MAX(hi, e);
+                }
+            }
+            cmdPtr += lc->cmdsize;
+        }
+        *outStart = lo;
+        *outEnd = hi;
+        return YES;
+    }
+    return NO;
+}
+
+static std::vector<FnMemRegion> fnReadableWritableRegions(uintptr_t mainStart, uintptr_t mainEnd) {
+    std::vector<FnMemRegion> out;
+    vm_address_t address = 0;
+    while (address < 0x0000800000000000ULL) {
+        vm_size_t size = 0;
+        uint32_t depth = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = vm_region_recurse_64(mach_task_self(), &address, &size, &depth, (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS || size == 0) break;
+        uintptr_t start = (uintptr_t)address;
+        uintptr_t end = start + (uintptr_t)size;
+        BOOL readable = (info.protection & VM_PROT_READ) != 0;
+        BOOL writable = (info.protection & VM_PROT_WRITE) != 0;
+        BOOL executable = (info.protection & VM_PROT_EXECUTE) != 0;
+        BOOL overlapsMain = start < mainEnd && end > mainStart;
+        if (readable && writable && !executable && !overlapsMain && size <= 128ULL * 1024ULL * 1024ULL) {
+            out.push_back({start, end});
+        }
+        address += size;
+    }
+    return out;
+}
+
+static BOOL fnRangeInRegions(const std::vector<FnMemRegion> &regions, uintptr_t start, size_t size) {
+    if (!start || size == 0) return NO;
+    uintptr_t end = start + size;
+    for (const FnMemRegion &r : regions) {
+        if (start >= r.start && end <= r.end) return YES;
+    }
+    return NO;
+}
+
+static BOOL fnReadMemory(uintptr_t address, void *out, size_t size) {
+    if (!address || !out || !size) return NO;
+    vm_size_t copied = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)address, (vm_size_t)size, (vm_address_t)out, &copied);
+    return kr == KERN_SUCCESS && copied == size;
+}
+
+static BOOL fnReadPtr(uintptr_t address, uintptr_t *out) {
+    return fnReadMemory(address, out, sizeof(*out));
+}
+
+static BOOL fnReadU32(uintptr_t address, uint32_t *out) {
+    return fnReadMemory(address, out, sizeof(*out));
+}
+
+static BOOL fnValidUEObject(const std::vector<FnMemRegion> &regions, uintptr_t mainStart, uintptr_t mainEnd, uintptr_t object) {
+    if (object < 0x100000000ULL || (object & 7) != 0) return NO;
+    if (object >= mainStart && object < mainEnd) return NO;
+    if (!fnRangeInRegions(regions, object, 0x28)) return NO;
+    uintptr_t vtable = 0, cls = 0;
+    uint32_t nameIndex = 0;
+    if (!fnReadPtr(object + 0x00, &vtable)) return NO;
+    if (!fnReadPtr(object + 0x10, &cls)) return NO;
+    if (!fnReadU32(object + 0x18, &nameIndex)) return NO;
+    if (vtable < mainStart || vtable >= mainEnd) return NO;
+    if (cls && (cls & 7) != 0) return NO;
+    if (nameIndex > 20000000U) return NO;
+    return YES;
+}
+
+static void __attribute__((unused)) fnRunUEPointerProbe(void) {
+    if (g_ueProbeFinished) return;
+    g_ueProbeFinished = YES;
+
+    uintptr_t mainStart = 0, mainEnd = 0;
+    if (!fnMainImageBounds(&mainStart, &mainEnd)) {
+        fnProbeLog(@"probe no-main-image");
+        return;
+    }
+
+    std::vector<FnMemRegion> regions = fnReadableWritableRegions(mainStart, mainEnd);
+    fnProbeLog([NSString stringWithFormat:@"probe start main=0x%llx..0x%llx regions=%zu",
+                (unsigned long long)mainStart, (unsigned long long)mainEnd, regions.size()]);
+
+    struct GiCandidate { uintptr_t gi; uintptr_t arr; uint32_t count; uintptr_t firstLp; };
+    std::vector<GiCandidate> giCandidates;
+    size_t regionIndex = 0;
+    for (const FnMemRegion &r : regions) {
+        regionIndex++;
+        uintptr_t regionSize = r.end - r.start;
+        fnProbeLog([NSString stringWithFormat:@"probe gi-region %zu/%zu start=0x%llx size=0x%llx candidates=%zu",
+                    regionIndex, regions.size(), (unsigned long long)r.start,
+                    (unsigned long long)regionSize, giCandidates.size()]);
+        uintptr_t nextProgress = r.start + (16ULL * 1024ULL * 1024ULL);
+        for (uintptr_t localPlayersField = r.start; localPlayersField + 0x10 < r.end; localPlayersField += 8) {
+            if (localPlayersField >= nextProgress) {
+                fnProbeLog([NSString stringWithFormat:@"probe gi-region-progress %zu/%zu at=0x%llx end=0x%llx candidates=%zu",
+                            regionIndex, regions.size(), (unsigned long long)localPlayersField,
+                            (unsigned long long)r.end, giCandidates.size()]);
+                nextProgress = localPlayersField + (16ULL * 1024ULL * 1024ULL);
+            }
+            uintptr_t arr = 0;
+            uint32_t count = 0, maxCount = 0;
+            if (!fnReadPtr(localPlayersField, &arr)) continue;
+            if (!fnReadU32(localPlayersField + 0x08, &count)) continue;
+            if (!fnReadU32(localPlayersField + 0x0c, &maxCount)) continue;
+            if (count < 1 || count > 4 || maxCount < count || maxCount > 8) continue;
+            if ((arr & 7) != 0 || !fnRangeInRegions(regions, arr, sizeof(uintptr_t) * count)) continue;
+            uintptr_t firstLp = 0;
+            if (!fnReadPtr(arr, &firstLp)) continue;
+            if (!fnValidUEObject(regions, mainStart, mainEnd, firstLp)) continue;
+            uintptr_t gi = localPlayersField - 0x38;
+            if (!fnValidUEObject(regions, mainStart, mainEnd, gi)) continue;
+            giCandidates.push_back({gi, arr, count, firstLp});
+            fnProbeLog([NSString stringWithFormat:@"gi cand=0x%llx lpArr=0x%llx count=%u first=0x%llx",
+                        (unsigned long long)gi, (unsigned long long)arr, count, (unsigned long long)firstLp]);
+            if (giCandidates.size() >= 16) break;
+        }
+        fnProbeLog([NSString stringWithFormat:@"probe gi-region-done %zu/%zu candidates=%zu",
+                    regionIndex, regions.size(), giCandidates.size()]);
+        if (giCandidates.size() >= 16) break;
+    }
+
+    for (const GiCandidate &gi : giCandidates) {
+        for (const FnMemRegion &r : regions) {
+            for (uintptr_t p = r.start; p + sizeof(uintptr_t) <= r.end; p += 8) {
+                uintptr_t ref = 0;
+                if (!fnReadPtr(p, &ref) || ref != gi.gi) continue;
+                uintptr_t maybeEngine = p - 0x1118;
+                if (fnValidUEObject(regions, mainStart, mainEnd, maybeEngine)) {
+                    uintptr_t viewport = 0, world = 0;
+                    fnReadPtr(maybeEngine + 0xae0, &viewport);
+                    if (fnValidUEObject(regions, mainStart, mainEnd, viewport)) {
+                        fnReadPtr(viewport + 0x78, &world);
+                    }
+                    BOOL worldOk = fnValidUEObject(regions, mainStart, mainEnd, world);
+                    uintptr_t worldGi = 0, level = 0, netDriver = 0, gameState = 0;
+                    if (worldOk) {
+                        fnReadPtr(world + 0x240, &worldGi);
+                        fnReadPtr(world + 0x40, &level);
+                        fnReadPtr(world + 0x48, &netDriver);
+                        fnReadPtr(world + 0x1c8, &gameState);
+                    }
+                    fnProbeLog([NSString stringWithFormat:@"engine ref=0x%llx engine=0x%llx viewport=0x%llx world=0x%llx worldOk=%d worldGi=0x%llx level=0x%llx net=0x%llx gs=0x%llx",
+                                (unsigned long long)p, (unsigned long long)maybeEngine, (unsigned long long)viewport,
+                                (unsigned long long)world, worldOk, (unsigned long long)worldGi,
+                                (unsigned long long)level, (unsigned long long)netDriver, (unsigned long long)gameState]);
+                }
+            }
+        }
+    }
+    fnProbeLog([NSString stringWithFormat:@"probe done gi=%zu", giCandidates.size()]);
+}
+
+static void fnScheduleUEPointerProbe(const struct sockaddr *dest) {
+    if (g_ueProbeScheduled || !dest || dest->sa_family != AF_INET) return;
+    const struct sockaddr_in *addr = (const struct sockaddr_in *)dest;
+    uint16_t port = ntohs(addr->sin_port);
+    if (port < 9000 || port > 9999) return;
+    g_ueProbeScheduled = YES;
+    fnProbeLog([NSString stringWithFormat:@"probe warmup-stop-scheduled udp_port=%u delay=20s", port]);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        fnProbeLog([NSString stringWithFormat:@"probe warmup-stop-fired udp_port=%u", port]);
+        fnRunUEPointerProbe();
+        raise(SIGSTOP);
+    });
+}
+
+static ssize_t hooked_sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *dest, socklen_t destLen) {
+    fnScheduleUEPointerProbe(dest);
+    return orig_sendto(fd, buf, len, flags, dest, destLen);
+}
+
 // --------- CONSTRUCTOR ---------
 
 
@@ -887,9 +1120,10 @@ static int pt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
     struct rebinding rebindings[] = {
         {"sysctl", (void *)pt_sysctl, (void **)&orig_sysctl},
         {"sysctlbyname", (void *)pt_sysctlbyname, (void **)&orig_sysctlbyname},
-        {"_availability_version_check", (void *)hooked_availability_version_check, (void **)&orig_availability_version_check}
+        {"_availability_version_check", (void *)hooked_availability_version_check, (void **)&orig_availability_version_check},
+        {"sendto", (void *)hooked_sendto, (void **)&orig_sendto}
     };
-    rebind_symbols(rebindings, 3);
+    rebind_symbols(rebindings, 4);
 
     NSString* currentVersion = @"4.0.0";
     NSString* lastVersion = [[NSUserDefaults standardUserDefaults] stringForKey:@"fnmactweak.lastSeenVersion"];
