@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.theos/
+out/
+packages/
+*.ipa
+*.dylib
+*.deb

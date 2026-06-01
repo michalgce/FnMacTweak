@@ -41,6 +41,7 @@
 #import <AVKit/AVKit.h>
 #import <SafariServices/SafariServices.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 // ─────────────────────────────────────────────────────────────────
@@ -77,6 +78,36 @@ static void FnAnimatePress(UIView *v, BOOL down) {
                      v.transform = CGAffineTransformMakeScale(scale, scale);
                    }
                    completion:nil];
+}
+
+static CGRect FnSceneBounds(UIWindowScene *scene, CGRect fallback) {
+  if (!scene) {
+    return CGRectIsEmpty(fallback) ? [UIScreen mainScreen].bounds : fallback;
+  }
+
+  @try {
+    id geometry = [scene respondsToSelector:@selector(effectiveGeometry)]
+                      ? [scene valueForKey:@"effectiveGeometry"]
+                      : nil;
+    SEL coordinateSpaceSel = NSSelectorFromString(@"coordinateSpace");
+    id coordinateSpace =
+        (geometry && [geometry respondsToSelector:coordinateSpaceSel])
+            ? [geometry valueForKey:@"coordinateSpace"]
+            : nil;
+    if (coordinateSpace && [coordinateSpace respondsToSelector:@selector(bounds)]) {
+      CGRect bounds =
+          ((CGRect(*)(id, SEL))objc_msgSend)(coordinateSpace, @selector(bounds));
+      if (!CGRectIsEmpty(bounds)) {
+        return bounds;
+      }
+    }
+  } @catch (__unused NSException *exception) {
+  }
+
+  if (!CGRectIsEmpty(fallback)) {
+    return fallback;
+  }
+  return [UIScreen mainScreen].bounds;
 }
 
 // =============================================================================
@@ -896,8 +927,7 @@ static void FnAnimatePress(UIView *v, BOOL down) {
 
   CGFloat W = 1000, H = W * 9.0 / 16.0;
   UIWindowScene *ws = (UIWindowScene *)self.videoWindow.windowScene;
-  CGRect sb = ws ? ws.effectiveGeometry.coordinateSpace.bounds
-                 : self.videoWindow.bounds;
+  CGRect sb = FnSceneBounds(ws, self.videoWindow.bounds);
   animTarget.transform = CGAffineTransformIdentity;
   animTarget.frame = CGRectMake(floor((sb.size.width - W) / 2.0),
                                 floor((sb.size.height - H) / 2.0), W, H);
@@ -954,8 +984,7 @@ static void FnAnimatePress(UIView *v, BOOL down) {
   CGFloat w = 1000;
   CGFloat h = w * 9.0 / 16.0;
   UIWindowScene *scene = (UIWindowScene *)self.videoWindow.windowScene;
-  CGRect screenBounds = scene ? scene.effectiveGeometry.coordinateSpace.bounds
-                              : self.videoWindow.bounds;
+  CGRect screenBounds = FnSceneBounds(scene, self.videoWindow.bounds);
 
   // Outer shadow wrapper — masksToBounds=NO so shadow renders outside bounds
   CGFloat ox = floor((screenBounds.size.width - w) / 2.0);
@@ -3928,8 +3957,7 @@ static NSString *getKeyName(GCKeyCode keyCode) {
 
   UIWindowScene *scene = (UIWindowScene *)
       [[UIApplication sharedApplication].connectedScenes anyObject];
-  CGRect screenBounds = scene ? scene.effectiveGeometry.coordinateSpace.bounds
-                              : CGRectMake(0, 0, 390, 844);
+  CGRect screenBounds = FnSceneBounds(scene, CGRectMake(0, 0, 390, 844));
 
   // Use translation delta — move the window by exactly how much the finger
   // moved, then reset to zero so each Changed event gives only the
